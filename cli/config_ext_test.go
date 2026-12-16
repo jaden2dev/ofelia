@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -119,8 +120,15 @@ func TestResolveConfigFiles_InputClasses(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(tmpDir, "sub"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "sub", "config.ini"), []byte("[global]\n"), 0o600))
 	require.NoError(t, os.Symlink(filepath.Join(tmpDir, "gone.ini"), filepath.Join(tmpDir, "z.ini")))
+	require.NoError(t, os.Symlink(filepath.Join(tmpDir, "sub"), filepath.Join(tmpDir, "link")))
+	if runtime.GOOS != "windows" {
+		// A directory name ending in ':' is not a volume name on Unix;
+		// the glob must still reach the file under it.
+		require.NoError(t, os.Mkdir(filepath.Join(tmpDir, "auth:"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "auth:", "config.ini"), []byte("[global]\n"), 0o600))
+	}
 
-	for name, tc := range map[string]struct {
+	cases := map[string]struct {
 		pattern string
 		want    []string
 	}{
@@ -133,13 +141,37 @@ func TestResolveConfigFiles_InputClasses(t *testing.T) {
 		// Matches, including the dangling symlink: the load fails on
 		// reading it, it is not silently skipped.
 		"dangling match":     {filepath.Join(tmpDir, "*.ini"), []string{"a.ini", "z.ini"}},
-		"meta in directory":  {filepath.Join(tmpDir, "*", "config.ini"), []string{filepath.Join("sub", "config.ini")}},
 		"directory as match": {filepath.Join(tmpDir, "sub"), nil},
 		"dotdot after real":  {tmpDir + "/sub/../a*.ini", []string{"a.ini"}},
+		// ".." after a symlink is resolved by the filesystem, not
+		// lexically: link points at sub, so this reaches tmpDir.
+		"dotdot after symlink": {tmpDir + "/link/../*.ini", []string{"a.ini", "z.ini"}},
 		// A forward slash separates segments on Windows too, as it
 		// did with filepath.Glob.
 		"forward slash": {tmpDir + "/*.ini", []string{"a.ini", "z.ini"}},
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		cases["meta in directory"] = struct {
+			pattern string
+			want    []string
+		}{filepath.Join(tmpDir, "*", "config.ini"), []string{filepath.Join("link", "config.ini"), filepath.Join("sub", "config.ini")}}
+	} else {
+		cases["meta in directory"] = struct {
+			pattern string
+			want    []string
+		}{filepath.Join(tmpDir, "*", "config.ini"), []string{
+			filepath.Join("auth:", "config.ini"),
+			filepath.Join("link", "config.ini"),
+			filepath.Join("sub", "config.ini"),
+		}}
+		// The ':' exception is for a bare volume name only, so a
+		// literal directory ending in ':' is joined with a separator.
+		cases["colon directory"] = struct {
+			pattern string
+			want    []string
+		}{filepath.Join(tmpDir, "auth:", "*.ini"), []string{filepath.Join("auth:", "config.ini")}}
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			files, err := resolveConfigFiles(tc.pattern)
@@ -152,8 +184,7 @@ func TestResolveConfigFiles_InputClasses(t *testing.T) {
 			}
 			require.Len(t, files, len(tc.want))
 			for i, want := range tc.want {
-				assert.True(t, filepath.IsAbs(files[i]) || files[i] == want, files[i])
-				assert.Contains(t, files[i], want)
+				assert.Equal(t, filepath.Join(tmpDir, want), filepath.Clean(files[i]))
 			}
 		})
 	}

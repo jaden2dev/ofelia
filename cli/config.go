@@ -337,7 +337,7 @@ func appendPathSegment(dir, name string) string {
 	if dir == "." {
 		return name
 	}
-	if last := dir[len(dir)-1]; os.IsPathSeparator(last) || last == ':' {
+	if last := dir[len(dir)-1]; os.IsPathSeparator(last) || dir == filepath.VolumeName(dir) {
 		return dir + name
 	}
 	return dir + string(filepath.Separator) + name
